@@ -25,7 +25,7 @@ const SCHEMA = [
   { group: 'Map' },
   { key: 'fill', label: 'cells per map', type: 'select', options: ['one group per screen cell', 'groups per map'], def: 'one group per screen cell', apply: 'map' },
   { key: 'groups', label: 'groups per map', type: 'range', min: 4, max: 600, step: 1, def: 80, apply: 'map' },
-  { key: 'zones', label: 'zones (max, 0 = off)', type: 'range', min: 0, max: 60, step: 1, def: 12, apply: 'map' },
+  { key: 'zones', label: 'zones (max, 0 = off)', type: 'range', min: 0, max: 60, step: 1, def: 0, apply: 'map' },
   { key: 'split', label: 'split first', type: 'select', options: ['largest', 'most spread'], def: 'largest', apply: 'map' },
 
   { group: 'Motion' },
