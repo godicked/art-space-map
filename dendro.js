@@ -15,6 +15,7 @@ const SCHEMA = [
   { key: 'theme', label: 'theme', type: 'select', options: ['dark', 'light'], def: 'dark', apply: 'style' },
   { key: 'size', label: 'image size (px)', type: 'range', min: 40, max: 400, step: 2, def: 150, apply: 'view' },
   { key: 'gap', label: 'gap (px)', type: 'range', min: 0, max: 30, step: 1, def: 8, apply: 'view' },
+  { key: 'ratio', label: 'real image ratio', type: 'check', def: false, apply: 'map' },
   { key: 'cover', label: 'fill cells (crop)', type: 'check', def: true, apply: 'style' },
   { key: 'showCount', label: 'group sizes', type: 'check', def: true, apply: 'style' },
   { key: 'bg', label: 'background', type: 'color', def: '#0b0b0e', apply: 'style' },
@@ -25,7 +26,7 @@ const SCHEMA = [
   { group: 'Map' },
   { key: 'fill', label: 'cells per map', type: 'select', options: ['one group per screen cell', 'groups per map'], def: 'one group per screen cell', apply: 'map' },
   { key: 'groups', label: 'groups per map', type: 'range', min: 4, max: 600, step: 1, def: 80, apply: 'map' },
-  { key: 'zones', label: 'zones (max, 0 = off)', type: 'range', min: 0, max: 60, step: 1, def: 0, apply: 'map' },
+  { key: 'zones', label: 'cluster boxes (0 = none)', type: 'range', min: 0, max: 60, step: 1, def: 0, apply: 'style' },
   { key: 'split', label: 'split first', type: 'select', options: ['largest', 'most spread'], def: 'largest', apply: 'map' },
 
   { group: 'Motion' },
@@ -39,6 +40,14 @@ const [meta, buf] = await Promise.all([
   fetch(D + 'tree.bin').then(r => { if (!r.ok) throw new Error('tree.bin missing: run tree.py'); return r.arrayBuffer(); }),
 ]);
 const P = loadParams(SCHEMA, STORE);
+// width / height of each image (aspect.f32 from bake.py); only the local bake has it
+const aspect = await fetch(D + 'aspect.f32').then(r => (r.ok ? r.arrayBuffer() : null)).then(b => (b && b.byteLength === meta.names.length * 4 ? new Float32Array(b) : null), () => null);
+if (!aspect) SCHEMA.splice(SCHEMA.findIndex(s => s.key === 'ratio'), 1);
+const ratioOn = () => !!(aspect && P.ratio && !flat);
+const clampAsp = a => Math.min(4, Math.max(0.25, a || 1));
+// the mean image shape (width / height): with real ratios a screen cell is that wide, so a typical
+// row of images is as wide as the screen when it is as tall as a cell
+const ASP = aspect ? Float32Array.from(aspect, clampAsp).reduce((s, v) => s + v, 0) / aspect.length : 1;
 
 // ---------- tree ----------
 // ids: 0..n-1 images, n..n+m-1 internal nodes; every node is the range [start, start + size) of `order`
@@ -92,46 +101,12 @@ function mapOf(roots) {
   const key = roots.join(',');
   if (maps.has(key)) return maps.get(key);
   const total = fixed() ? MW * MH : P.groups;
-  const zones = P.zones > 1 && P.zones < total ? cut(roots, P.zones) : null;
-  if (zones && zones.length > 1) return zoneMap(key, roots, zones, total);
   const groups = cut(roots, total);
   const wrap = fixed() && groups.length === MW * MH;
   const [cols, rows] = wrap ? [MW, MH] : dims(groups.length), curve = gilbert(cols, rows);
   const grid = new Map(), cell = new Map();
   groups.forEach((g, i) => { grid.set(K(...curve[i]), g); cell.set(g, curve[i]); });
-  const mp = { roots, groups, cols, rows, grid, cell, wrap, zones: null, zone: new Map() };
-  maps.set(key, mp);
-  return mp;
-}
-// a map split into zones: the grid is cut into one rectangle per zone (a treemap, in tree order,
-// each rectangle's area about its share of the images), then each zone is cut into as many groups
-// as its rectangle has cells, laid along a curve inside it
-function zoneMap(key, roots, zones, total) {
-  const [cols, rows] = fixed() ? [MW, MH] : dims(total);
-  const rects = [];
-  (function slice(zs, x, y, w, h) {
-    if (zs.length === 1) { rects.push([zs[0], x, y, w, h]); return; }
-    const all = zs.reduce((k, z) => k + size(z), 0);
-    let i = 1, acc = size(zs[0]);   // two halves of about equal size, still in tree order
-    while (i < zs.length - 1 && acc + size(zs[i]) / 2 < all / 2) acc += size(zs[i++]);
-    const a = zs.slice(0, i), b = zs.slice(i);
-    const horiz = w >= h, len = horiz ? w : h, side = horiz ? h : w;
-    // each part needs at least one cell per zone
-    const lo = Math.ceil(a.length / side), hi = len - Math.ceil(b.length / side);
-    const c = Math.max(lo, Math.min(hi, Math.round(len * acc / all)));
-    if (horiz) { slice(a, x, y, c, h); slice(b, x + c, y, w - c, h); }
-    else { slice(a, x, y, w, c); slice(b, x, y + c, w, h - c); }
-  })(zones, 0, 0, cols, rows);
-  const groups = [], grid = new Map(), cell = new Map(), zone = new Map();
-  for (const [z, x, y, w, h] of rects) {
-    const curve = gilbert(w, h);
-    cut([z], w * h).forEach((g, i) => {
-      const c = [x + curve[i][0], y + curve[i][1]];
-      groups.push(g); grid.set(K(...c), g); cell.set(g, c); zone.set(g, z);
-    });
-  }
-  // never wraps: the map stays put on the screen so the zone rectangles stay whole; the highlight moves
-  const mp = { roots, groups, cols, rows, grid, cell, wrap: false, zones, zone };
+  const mp = { roots, groups, cols, rows, grid, cell, wrap };
   maps.set(key, mp);
   return mp;
 }
@@ -190,7 +165,7 @@ function setupView() {
   // at least 3 × 3 cells, even in a tiny window (a 1-cell map would only hold the group itself)
   const size = Math.max(16, Math.min(P.size, VW() / 3, innerHeight / 3));
   const oddDown = k => Math.max(3, k % 2 ? k : k - 1);
-  MW = oddDown(Math.floor(VW() / size)); MH = oddDown(Math.floor(innerHeight / size));
+  MW = oddDown(Math.floor(VW() / (size * (ratioOn() ? ASP : 1)))); MH = oddDown(Math.floor(innerHeight / size));
   view.style.setProperty('--gap', `${P.gap}px`);
   cs = size;
   if (fixed() && !flat) {
@@ -200,8 +175,9 @@ function setupView() {
   } else {
     // enough cells to cover the window (edge cells are cut)
     const odd = k => (k % 2 ? k : k + 1);
-    W = odd(Math.ceil(VW() / size)); H = odd(Math.ceil(innerHeight / size));
-    csx = csy = cs;
+    const a = ratioOn() ? ASP : 1;
+    W = odd(Math.ceil(VW() / (size * a))); H = odd(Math.ceil(innerHeight / size));
+    csx = cs * a; csy = cs;
   }
   hx = (W - 1) / 2; hy = (H - 1) / 2;
   offX = SB() + (VW() - W * csx) / 2; offY = (innerHeight - H * csy) / 2;
@@ -210,7 +186,7 @@ function setupView() {
     const el = document.createElement('div');
     el.className = 'cell';
     const sw = csx - P.gap, sh = csy - P.gap;
-    el.base = [offX - SB() + (i % W) * csx + P.gap / 2, offY + Math.floor(i / W) * csy + P.gap / 2, sw, sh];
+    el.grid = el.base = [offX - SB() + (i % W) * csx + P.gap / 2, offY + Math.floor(i / W) * csy + P.gap / 2, sw, sh];
     place(el, 0, 0, 0, 0);
     const im = document.createElement('img'); im.decoding = 'sync'; im.draggable = false;
     const c = document.createElement('span'); c.className = 'count num';
@@ -231,14 +207,114 @@ function setupView() {
   }
 }
 
-// a cell at its grid place, pulled in by l t r b px on each side (the gutter between zones)
-const ZPAD = 9;
+// a cell at its grid place, pulled in by l t r b px on each side
 function place(el, l, t, r, b) {
   const [x, y, w, h] = el.base;
   Object.assign(el.style, { left: `${x + l}px`, top: `${y + t}px`, width: `${w - l - r}px`, height: `${h - t - b}px` });
   // the zone line runs down the middle of the gutter
   const e = el.parts?.edge, g = P.gap / 2;
   if (e) Object.assign(e.style, { left: `${-(g + l)}px`, top: `${-(g + t)}px`, right: `${-(g + r)}px`, bottom: `${-(g + b)}px` });
+}
+// where each screen cell sits (el.base, view coordinates, gap excluded). Square cells by default.
+// With the real image ratio, every screen row is a justified row: its cells are as wide as their
+// images at one row height, centred. A row is at most as tall as fills the grid width; within that,
+// the rows share the grid height as evenly as they can (the shortest rows give their spare height
+// to the others). No image is cropped and little space is lost.
+function layoutCells() {
+  if (nestedOn()) { nestedLayout(); return; }
+  boxes.innerHTML = '';
+  if (!ratioOn()) { els.forEach(el => { el.base = el.grid; }); return; }
+  const gw = W * csx, gh = H * csy, g2 = P.gap / 2, rows = [];
+  let total = 0;
+  for (let r = 0; r < H; r++) {
+    const a = [];
+    for (let c = 0; c < W; c++) {
+      const g = groupAt(cam[0] + c - hx, cam[1] + r - hy);
+      a.push(g === undefined ? ASP : clampAsp(aspect[rep(g)]));
+    }
+    const ih = Math.max(1, gw - W * P.gap) / a.reduce((x, y) => x + y, 0);   // image height of a full-width row
+    rows.push({ a, ih }); total += ih;
+  }
+  // every row gets min(its full-width height, t), t such that the rows fill the height
+  const room = Math.max(1, gh - H * P.gap), caps = rows.map(r => r.ih).sort((x, y) => x - y);
+  let t = Infinity;
+  if (total > room) {
+    let used = 0;
+    for (let i = 0; i < H; i++) {
+      const tt = (room - used) / (H - i);
+      if (tt <= caps[i]) { t = tt; break; }
+      used += caps[i];
+    }
+  }
+  const hs = rows.map(r => Math.min(r.ih, t));
+  let y = offY + Math.max(0, (room - hs.reduce((x, v) => x + v, 0)) / 2);
+  rows.forEach(({ a }, r) => {
+    const h = hs[r], rowW = a.reduce((s, v) => s + v * h + P.gap, 0);
+    let x = offX - SB() + (gw - rowW) / 2;
+    a.forEach((v, c) => { els[r * W + c].base = [x + g2, y + g2, v * h, h]; x += v * h + P.gap; });
+    y += h + P.gap;
+  });
+}
+// nested boxes: the screen is cut like the tree, one box per split holding its two halves side by
+// side (cut across the longer side, in proportion to how many groups each half holds), each box
+// framed and labelled with its image count, the groups as cells inside the innermost boxes
+const boxes = document.createElement('div'); boxes.id = 'boxes';
+let boxRects = [];   // [x, y, w, h, node] of each drawn box, outer boxes first
+const nestedOn = () => P.zones > 0 && !flat;
+function nestedLayout() {
+  const at = new Map();   // group -> screen cell index (first copy only)
+  els.forEach((el, i) => {
+    const g = groupAt(cam[0] + (i % W) - hx, cam[1] + Math.floor(i / W) - hy);
+    if (g !== undefined && !at.has(g)) at.set(g, i);
+    el.base = [-9999, -9999, 0, 0];
+  });
+  const inMap = new Set(here().groups);
+  // the tree under the roots, cut down to the groups on screen; a split with one half off screen passes through
+  const build = v => {
+    if (inMap.has(v) || v < n) return at.has(v) ? { g: v, k: 1 } : null;
+    const a = build(L[v - n]), b = build(R[v - n]);
+    if (!a || !b) return a || b;
+    return { v, kids: [a, b], k: a.k + b.k };
+  };
+  const tops = top().map(build).filter(Boolean);
+  // the boxed clusters: the roots split top-down (biggest first) into P.zones groups, and every
+  // split above them, up to the map's own roots
+  const clusters = cut(top(), P.zones), boxed = new Set();
+  for (const c of clusters) for (const r of top()) {
+    let v = r;
+    while (v >= n && holds(v, start(c))) {
+      boxed.add(v);
+      if (v === c) break;
+      v = holds(L[v - n], start(c)) ? L[v - n] : R[v - n];
+    }
+  }
+  const root = tops.length === 1 ? tops[0] : tops.reduce((a, b) => ({ v: -1, kids: [a, b], k: a.k + b.k }));
+  const PAD = 4, HEAD = 15, g2 = P.gap / 2;
+  let html = '';
+  boxRects = [];
+  const box = (t, x, y, w, h, depth) => {
+    if (t.g !== undefined) { els[at.get(t.g)].base = [x + g2, y + g2, Math.max(1, w - P.gap), Math.max(1, h - P.gap)]; return; }
+    const label = boxed.has(t.v) && w > 90 && h > 40;
+    if (boxed.has(t.v)) {
+      boxRects.push([x, y, w, h, t.v]);
+      html += `<div class="box" data-i="${boxRects.length - 1}" style="left:${x}px;top:${y}px;width:${w}px;height:${h}px;--d:${depth}">` +
+        (label ? `<span><b class="num">${size(t.v).toLocaleString('en')}</b> images</span>` : '') + '</div>';
+      x += PAD; w -= 2 * PAD; h -= PAD + (label ? HEAD : PAD); y += label ? HEAD : PAD;
+    }
+    const [a, b] = t.kids, f = a.k / t.k;
+    if (w >= h) { const c = Math.round(w * f); box(a, x, y, c, h, depth + 1); box(b, x + c, y, w - c, h, depth + 1); }
+    else { const c = Math.round(h * f); box(a, x, y, w, c, depth + 1); box(b, x, y + c, w, h - c, depth + 1); }
+  };
+  if (root) box(root, 4, 4, VW() - 8, innerHeight - 8, 0);
+  boxes.innerHTML = html;
+  if (boxes.parentNode !== view) view.prepend(boxes);
+  hotBox();
+}
+// the screen cell (offset from the centre) whose place, gap included, holds a window point
+function cellAt(x, y) {
+  x -= SB();
+  const i = els.findIndex(el => { const [l, t, w, h] = el.base, g = P.gap / 2; return x >= l - g && x < l + w + g && y >= t - g && y < t + h + g; });
+  return i < 0 ? null : [(i % W) - hx, Math.floor(i / W) - hy];
 }
 // light mode ignores the background colour param (a dark default would defeat it)
 const light = () => P.theme === 'light';
@@ -251,25 +327,15 @@ function draw() {
   view.classList.toggle('nocount', !P.showCount);
   view.style.display = flat ? 'none' : ''; fc.style.display = flat ? '' : 'none';
   if (flat) { renderFlat(); hudUpdate(); return; }
+  layoutCells();
+  view.classList.toggle('ratio', ratioOn());
   els.forEach((el, i) => {
     const g = groupAt(cam[0] + (i % W) - hx, cam[1] + Math.floor(i / W) - hy), { img, count, edge } = el.parts;
     el.classList.toggle('off', g === undefined);
     el.classList.toggle('group', g !== undefined && g >= n);
     el.classList.toggle('cover', P.cover);
-    el.classList.toggle('center', !here().zones && (i % W) - hx === sel[0] && Math.floor(i / W) - hy === sel[1]);
-    edge.className = 'edge';
-    const zmp = here();
-    if (zmp.zones && g !== undefined) {   // a line wherever the next cell is in another zone
-      const z = zmp.zone.get(g), cx = cam[0] + (i % W) - hx, cy = cam[1] + Math.floor(i / W) - hy;
-      const other = (dx, dy) => { const u = groupAt(cx + dx, cy + dy); return u === undefined || zmp.zone.get(u) !== z; };
-      const sl = other(-1, 0), sr = other(1, 0), st = other(0, -1), sb = other(0, 1);
-      edge.className = 'edge' + (sl ? ' l' : '') + (sr ? ' r' : '') + (st ? ' t' : '') + (sb ? ' b' : '');
-      place(el, sl ? ZPAD : 0, st ? ZPAD : 0, sr ? ZPAD : 0, sb ? ZPAD : 0);
-      const hg = hiGroup();
-      const on = hg !== undefined && zmp.zone.get(hg) === z;
-      el.classList.toggle('zonehi', on);
-      el.classList.toggle('zonelo', hg !== undefined && !on);
-    } else { el.classList.remove('zonehi', 'zonelo'); place(el, 0, 0, 0, 0); }
+    el.classList.toggle('center', (i % W) - hx === sel[0] && Math.floor(i / W) - hy === sel[1]);
+    place(el, 0, 0, 0, 0);
     showPick(el, g);
     el.parts.seen.className = 'seen' + (g === undefined ? '' : seenOf(g));
     if (g === undefined) { img.removeAttribute('src'); img.style.visibility = 'hidden'; count.textContent = ''; return; }
@@ -367,9 +433,8 @@ function nextLevel() {
     p = g !== undefined && picks.includes(g) ? posOf[rep(g)] : posOf[lvRep(picks)];
   } else {
     if (g === undefined) return null;
-    const z = mp.zones ? mp.zone.get(g) : g;   // with zones, any group opens its whole zone
-    if (z < n) return null;
-    roots = [z]; p = posOf[rep(g)];
+    if (g < n) return null;
+    roots = [g]; p = posOf[rep(g)];
   }
   // nothing left to split: the new map would be this one
   const nm = mapOf(roots);
@@ -386,6 +451,32 @@ function deeper(p) {
   zoom('zoomIn'); draw();
   return true;
 }
+// the innermost box under a window point
+// (never the map's own root: zooming into it would open this same map)
+const boxAt = (cx, cy) => { const x = cx - SB(), r = top(); return boxRects.findLastIndex(([l, t, w, h, v]) => !r.includes(v) && x >= l && x < l + w && cy >= t && cy < t + h); };
+// the box under the pointer looks hovered, over its images too (not with cmd / ctrl: then the image is the target)
+let ptr = null;
+function hotBox() {
+  const i = ptr && !ptr.mod ? boxAt(ptr.x, ptr.y) : -1;
+  for (const el of boxes.children) el.classList.toggle('hot', +el.dataset.i === i);
+  view.classList.toggle('boxhot', i >= 0);   // the box is the target: no single-cell highlight
+}
+addEventListener('pointermove', e => { ptr = { x: e.clientX, y: e.clientY, mod: e.metaKey || e.ctrlKey }; hotBox(); });
+const modKey = e => { if (ptr && (e.key === 'Meta' || e.key === 'Control')) { ptr.mod = e.type === 'keydown'; hotBox(); } };
+addEventListener('keydown', modKey); addEventListener('keyup', modKey);
+view.addEventListener('pointerleave', () => { ptr = null; hotBox(); });
+// zoom into the innermost box under a window point: its cluster becomes the next map
+function openBoxAt(cx, cy) {
+  const b = boxRects[boxAt(cx, cy)];
+  if (!b || flat) return false;
+  const v = b[4], g = hiGroup();
+  saved[path.length - 1] = { cam: cam.slice(), sel: sel.slice() };
+  path.push([v]); clearPick();
+  openAt(g !== undefined && holds(v, start(g)) ? posOf[rep(g)] : posOf[rep(v)]);
+  zoom('zoomIn'); draw();
+  return true;
+}
+view.addEventListener('click', e => { if (!mouseMode() && !e.target.closest('.cell')) openBoxAt(e.clientX, e.clientY); });
 // back to the map `level` (0 = top), as it was when we left it
 function goTo(level) {
   if (level < 0 || level >= path.length - 1) return;
@@ -438,7 +529,7 @@ function hudUpdate() {
   help.textContent = flat
     ? 'drag: pan · scroll: zoom · hover: highlight · click: select / unselect · double-click: into its group · F / Esc: back to the map · Tab: menu'
     : mouseMode()
-    ? 'hover: highlight · click: select · drag: add a rectangle · shift-drag: remove a rectangle · scroll: into the selection (or the hovered group) / back out · F: flatten · Tab: menu'
+    ? 'hover: highlight · click: select · drag: add a rectangle · shift-drag: remove a rectangle · scroll: into the selection, else the hovered box (cmd/ctrl: the hovered image) / back out · click a box: into it · F: flatten · Tab: menu'
     : HELP;
 }
 
@@ -516,10 +607,8 @@ const chosen = new Uint8Array(n);
 let prefix = new Int32Array(n + 1);   // prefix[i] = selected among order positions < i
 function recount() { for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + chosen[i]; }
 const picked = v => prefix[start(v) + size(v)] - prefix[start(v)];
-// with zones, picking any group picks its whole zone
-const unit = g => here().zone.get(g) ?? g;
 function setPicked(groups, on) {
-  for (const g of groups.map(unit)) chosen.fill(on ? 1 : 0, start(g), start(g) + size(g));
+  for (const g of groups) chosen.fill(on ? 1 : 0, start(g), start(g) + size(g));
   recount(); draw();
 }
 function showPick(el, g) {
@@ -539,12 +628,8 @@ pickInfo.querySelector('button').onclick = () => { clearPick(); draw(); };
 
 // ---------- mouse ("one group per screen cell", not flat) ----------
 // hover: highlight · click: select / unselect a group · drag: add a rectangle · shift-drag: remove one
-// wheel up: into the selected groups (the hovered group when none is) · wheel down: back out
+// wheel up: into the selected groups, else the hovered box (cmd / ctrl: the hovered image) · wheel down: back out
 const mouseMode = () => fixed() && !flat;
-const cellAt = (x, y) => {   // screen cell under a window point, as an offset from the centre
-  const cx = Math.floor((x - offX) / csx), cy = Math.floor((y - offY) / csy);
-  return cx < 0 || cy < 0 || cx >= W || cy >= H ? null : [cx - hx, cy - hy];
-};
 const rubber = document.getElementById('rubber');
 let drag = null;
 view.addEventListener('pointerdown', e => {
@@ -569,17 +654,22 @@ view.addEventListener('pointermove', e => {
 view.addEventListener('pointerup', e => {
   if (!drag) return;
   const d = drag; drag = null; rubber.style.display = 'none';
-  if (!d.moved) {   // click: toggle the group under the pointer
+  if (!d.moved) {   // click: toggle the group under the pointer (or zoom into the box under it)
     const c = cellAt(e.clientX, e.clientY), g = c && groupAt(cam[0] + c[0], cam[1] + c[1]);
-    if (g !== undefined && g !== null) setPicked([g], picked(unit(g)) < size(unit(g)));
+    if (!c) { openBoxAt(e.clientX, e.clientY); return; }
+    if (g !== undefined && g !== null) setPicked([g], picked(g) < size(g));
     return;
   }
   // every cell the rectangle touches
-  const a = cellAt(Math.max(Math.min(d.x, e.clientX), offX), Math.max(Math.min(d.y, e.clientY), offY));
-  const b = cellAt(Math.min(Math.max(d.x, e.clientX), offX + W * csx - 1), Math.min(Math.max(d.y, e.clientY), offY + H * csy - 1));
-  if (!a || !b) return;
+  const l = Math.min(d.x, e.clientX) - SB(), r = Math.max(d.x, e.clientX) - SB();
+  const t = Math.min(d.y, e.clientY), b = Math.max(d.y, e.clientY);
   const groups = [];
-  for (let y = a[1]; y <= b[1]; y++) for (let x = a[0]; x <= b[0]; x++) { const g = groupAt(cam[0] + x, cam[1] + y); if (g !== undefined) groups.push(g); }
+  els.forEach((el, i) => {
+    const [x, y, w, h] = el.base;
+    if (x > r || x + w < l || y > b || y + h < t) return;
+    const g = groupAt(cam[0] + (i % W) - hx, cam[1] + Math.floor(i / W) - hy);
+    if (g !== undefined) groups.push(g);
+  });
   setPicked(groups, !d.remove);
 });
 view.addEventListener('dragstart', e => e.preventDefault());
@@ -595,7 +685,10 @@ view.addEventListener('wheel', e => {
   if (Math.abs(wheelSum) < 40) return;
   const c = cellAt(e.clientX, e.clientY);
   if (c && groupAt(cam[0] + c[0], cam[1] + c[1]) !== undefined) sel = c;
-  if (wheelSum < 0) deeper(); else back();
+  // in: the selection when there is one, else the hovered image's group with cmd / ctrl,
+  // else the innermost cluster box under the pointer (the hovered group when no box holds it)
+  if (wheelSum >= 0) back();
+  else if (prefix[n] || e.metaKey || e.ctrlKey || !openBoxAt(e.clientX, e.clientY)) deeper();
   wheelSum = 0; wheelQuiet = now + 350;
 }, { passive: false });
 
